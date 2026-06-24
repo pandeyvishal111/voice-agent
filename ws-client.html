@@ -1,0 +1,107 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>WS S2S Demo</title></head>
+<body>
+  <h3>WebSocket Speech Conversation</h3>
+  <button id="start">Start</button>
+  <button id="stop" disabled>Stop</button>
+  <p>Status: <span id="status">idle</span></p>
+
+  <script>
+  const WS_URL = "ws://<PUBLIC_IP>:4000"; // replace with your server
+  const CHUNK_MS = 250; // MediaRecorder timeslice
+  let ws, mediaRecorder, audioCtx, playQueue = Promise.resolve();
+
+  const startBtn = document.getElementById('start');
+  const stopBtn = document.getElementById('stop');
+  const status = document.getElementById('status');
+
+  startBtn.onclick = async () => {
+    status.textContent = 'connecting websocket';
+    ws = new WebSocket(WS_URL);
+    ws.binaryType = 'arraybuffer';
+
+    ws.onopen = () => {
+      status.textContent = 'websocket open, requesting mic';
+      startRecording();
+    };
+
+    ws.onmessage = async (ev) => {
+      if (typeof ev.data === 'string') {
+        // control messages
+        try {
+          const obj = JSON.parse(ev.data);
+          if (obj.type === 'error') {
+            status.textContent = 'server error: ' + obj.message;
+          }
+        } catch(e){}
+        return;
+      }
+      // binary audio chunk from server (WAV)
+      const arrayBuffer = await ev.data.arrayBuffer();
+      playAudioBuffer(arrayBuffer);
+    };
+
+    ws.onclose = () => {
+      status.textContent = 'websocket closed';
+    };
+
+    ws.onerror = (e) => {
+      status.textContent = 'websocket error';
+      console.error(e);
+    };
+
+    startBtn.disabled = true;
+    stopBtn.disabled = false;
+  };
+
+  stopBtn.onclick = () => {
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      mediaRecorder.stop();
+    }
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'end' }));
+      ws.close();
+    }
+    startBtn.disabled = false;
+    stopBtn.disabled = true;
+    status.textContent = 'stopped';
+  };
+
+  async function startRecording() {
+    status.textContent = 'getting mic';
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm' });
+    mediaRecorder.ondataavailable = e => {
+      if (e.data && e.data.size > 0 && ws && ws.readyState === WebSocket.OPEN) {
+        // send each small blob as binary
+        e.data.arrayBuffer().then(buf => ws.send(buf));
+      }
+    };
+    mediaRecorder.onstart = () => status.textContent = 'recording';
+    mediaRecorder.onstop = () => status.textContent = 'recording stopped';
+    mediaRecorder.start(CHUNK_MS); // timeslice in ms
+  }
+
+  // decode and play incoming WAV chunks sequentially
+  async function playAudioBuffer(arrayBuffer) {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    try {
+      const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer.slice(0));
+      // chain playback to avoid overlap
+      playQueue = playQueue.then(() => {
+        return new Promise(resolve => {
+          const src = audioCtx.createBufferSource();
+          src.buffer = audioBuffer;
+          src.connect(audioCtx.destination);
+          src.onended = resolve;
+          src.start();
+        });
+      });
+    } catch (e) {
+      console.error('decode error', e);
+    }
+  }
+  </script>
+</body>
+</html>

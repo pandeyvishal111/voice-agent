@@ -1,0 +1,248 @@
+trigger:
+  branches:
+    include:
+      - main
+      - master
+
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  azureServiceConnection: ultravox-a100-service-connection
+  resourceGroup: provaantech-poc-rg
+  vmName: ultravox-a100-1
+  nsgName: ultravox-a100-1-nsg
+  publicIp: 20.46.170.186
+  appDir: /home/azureuser/utravoxai
+  repoUrl: https://dev.azure.com/azureai0051/utravoxai/_git/utravoxai
+  ultravoxModelId: fixie-ai/ultravox-v0_5-llama-3_1-8b
+
+stages:
+  - stage: Deploy
+    displayName: Deploy to A100 VM
+    jobs:
+      - job: DeployOnVm
+        displayName: Build and restart containers on VM
+        steps:
+          - checkout: self
+            persistCredentials: true
+
+          - task: AzureCLI@2
+            displayName: Open demo/API NSG ports
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+
+                create_rule() {
+                  local name="$1"
+                  local port="$2"
+
+                  if az network nsg rule show \
+                    --resource-group "$(resourceGroup)" \
+                    --nsg-name "$(nsgName)" \
+                    --name "$name" >/dev/null 2>&1; then
+                    echo "NSG rule exists: $name"
+                    return
+                  fi
+
+                  local existing
+                  existing="$(az network nsg rule list \
+                    --resource-group "$(resourceGroup)" \
+                    --nsg-name "$(nsgName)" \
+                    --query "[?direction=='Inbound' && access=='Allow' && protocol=='Tcp' && (destinationPortRange=='$port' || contains(destinationPortRanges, '$port'))].name | [0]" \
+                    -o tsv)"
+
+                  if [ -n "$existing" ]; then
+                    echo "NSG already allows port $port via rule: $existing"
+                    return
+                  fi
+
+                  local priority
+                  for candidate in $(seq 1101 4096); do
+                    local used
+                    used="$(az network nsg rule list \
+                      --resource-group "$(resourceGroup)" \
+                      --nsg-name "$(nsgName)" \
+                      --query "[?direction=='Inbound' && priority==\`$candidate\`].name | [0]" \
+                      -o tsv)"
+                    if [ -z "$used" ]; then
+                      priority="$candidate"
+                      break
+                    fi
+                  done
+
+                  if [ -z "${priority:-}" ]; then
+                    echo "No free inbound NSG priority found." >&2
+                    exit 1
+                  fi
+
+                  az network nsg rule create \
+                    --resource-group "$(resourceGroup)" \
+                    --nsg-name "$(nsgName)" \
+                    --name "$name" \
+                    --priority "$priority" \
+                    --access Allow \
+                    --direction Inbound \
+                    --protocol Tcp \
+                    --source-address-prefixes Internet \
+                    --source-port-ranges '*' \
+                    --destination-address-prefixes '*' \
+                    --destination-port-ranges "$port"
+                }
+
+                create_rule allow-http-80 80
+                create_rule allow-https-443 443
+                create_rule allow-demo-ws-4000 4000
+                create_rule allow-api-8080 8080
+
+          - task: AzureCLI@2
+            displayName: Deploy compose stack on VM
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+
+                if [ -z "${HF_TOKEN:-}" ]; then
+                  echo "HF_TOKEN pipeline secret variable is required." >&2
+                  exit 1
+                fi
+
+                if [ -z "${AZDO_TOKEN:-}" ]; then
+                  echo "System.AccessToken is unavailable. Enable 'Allow scripts to access OAuth token' for this pipeline." >&2
+                  exit 1
+                fi
+
+                HF_TOKEN_B64="$(printf '%s' "$HF_TOKEN" | base64 -w0)"
+                AZDO_TOKEN_B64="$(printf '%s' "$AZDO_TOKEN" | base64 -w0)"
+
+                cat > vm-deploy.sh <<'REMOTE_SCRIPT'
+                set -Eeuo pipefail
+
+                HF_TOKEN="$(printf '%s' '__HF_TOKEN_B64__' | base64 -d)"
+                AZDO_TOKEN="$(printf '%s' '__AZDO_TOKEN_B64__' | base64 -d)"
+                APP_DIR='$(appDir)'
+                REPO_URL='$(repoUrl)'
+                PUBLIC_IP='$(publicIp)'
+                ULTRAVOX_MODEL_ID='$(ultravoxModelId)'
+                BRANCH_NAME='$(Build.SourceBranchName)'
+                MODEL_DIR='/mnt/models/llama3'
+                CACHE_DIR='/mnt/extradisk/hfcache'
+
+                log() {
+                  printf '\n[%s] %s\n' "$(date +'%Y-%m-%d %H:%M:%S')" "$*"
+                }
+
+                docker_cmd() {
+                  if docker info >/dev/null 2>&1; then
+                    docker "$@"
+                  elif command -v sudo >/dev/null 2>&1 && sudo -n docker info >/dev/null 2>&1; then
+                    sudo docker "$@"
+                  else
+                    echo "Docker is not available to this user." >&2
+                    exit 1
+                  fi
+                }
+
+                compose() {
+                  docker_cmd compose -f docker-compose.yml -f docker-compose.vm.yml "$@"
+                }
+
+                require_cmd() {
+                  if ! command -v "$1" >/dev/null 2>&1; then
+                    echo "Missing required command: $1" >&2
+                    exit 1
+                  fi
+                }
+
+                require_cmd git
+                require_cmd curl
+                require_cmd docker
+
+                log "Checking GPU access from Docker"
+                docker_cmd run --rm --gpus all nvidia/cuda:12.1.0-runtime-ubuntu22.04 nvidia-smi
+
+                log "Checking mounted model/cache paths"
+                test -d "$MODEL_DIR"
+                mkdir -p "$CACHE_DIR"
+
+                AUTH_REPO_URL="$(printf '%s' "$REPO_URL" | sed "s#https://#https://oauth2:${AZDO_TOKEN}@#")"
+
+                log "Cloning or updating repo"
+                if [ -d "$APP_DIR/.git" ]; then
+                  git -C "$APP_DIR" remote set-url origin "$AUTH_REPO_URL"
+                  git -C "$APP_DIR" fetch --all --prune
+                  git -C "$APP_DIR" checkout -B "$BRANCH_NAME" "origin/$BRANCH_NAME"
+                  git -C "$APP_DIR" reset --hard "origin/$BRANCH_NAME"
+                elif [ -d "$APP_DIR" ]; then
+                  echo "$APP_DIR exists but is not a git repository." >&2
+                  exit 1
+                else
+                  git clone --branch "$BRANCH_NAME" "$AUTH_REPO_URL" "$APP_DIR"
+                fi
+                git -C "$APP_DIR" remote set-url origin "$REPO_URL"
+
+                cd "$APP_DIR"
+
+                log "Writing .env"
+                umask 077
+                {
+                  printf 'HF_TOKEN=%s\n' "$HF_TOKEN"
+                  printf 'ULTRAVOX_MODEL_ID=%s\n' "$ULTRAVOX_MODEL_ID"
+                } > .env
+
+                log "Ensuring TLS certificate exists"
+                mkdir -p certs
+                if [ ! -s certs/cert.pem ] || [ ! -s certs/key.pem ]; then
+                  require_cmd openssl
+                  openssl req -x509 -newkey rsa:2048 -sha256 -days 365 -nodes \
+                    -keyout certs/key.pem \
+                    -out certs/cert.pem \
+                    -subj "/CN=$PUBLIC_IP" \
+                    -addext "subjectAltName=IP:$PUBLIC_IP,DNS:localhost"
+                fi
+
+                log "Removing old standalone container"
+                docker_cmd rm -f ultravox-inference >/dev/null 2>&1 || true
+
+                log "Building and starting compose stack"
+                compose up -d --build
+                compose ps
+
+                log "Waiting for API health"
+                for attempt in $(seq 1 90); do
+                  if curl -fsS http://127.0.0.1:8080/health; then
+                    break
+                  fi
+                  if [ "$attempt" -eq 90 ]; then
+                    compose logs --tail=200 ultravox >&2
+                    exit 1
+                  fi
+                  sleep 10
+                done
+
+                log "Checking browser demo"
+                curl -fsS http://127.0.0.1:4000/voice-assistant.html >/dev/null
+
+                log "Deployment complete: https://$PUBLIC_IP/"
+                REMOTE_SCRIPT
+
+                sed -i \
+                  -e "s#__HF_TOKEN_B64__#$HF_TOKEN_B64#g" \
+                  -e "s#__AZDO_TOKEN_B64__#$AZDO_TOKEN_B64#g" \
+                  vm-deploy.sh
+
+                az vm run-command invoke \
+                  --resource-group "$(resourceGroup)" \
+                  --name "$(vmName)" \
+                  --command-id RunShellScript \
+                  --scripts @vm-deploy.sh
+            env:
+              HF_TOKEN: $(HF_TOKEN)
+              AZDO_TOKEN: $(System.AccessToken)

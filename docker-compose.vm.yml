@@ -1,0 +1,21 @@
+services:
+  ultravox:
+    restart: always
+    ports:
+      - "8080:80"
+    environment:
+      HF_TOKEN: ${HF_TOKEN:?Set HF_TOKEN in .env or the shell before deploying}
+      HF_HOME: /cache
+      TRANSFORMERS_CACHE: /cache
+      ULTRAVOX_MODEL_ID: ${ULTRAVOX_MODEL_ID:-fixie-ai/ultravox-v0_5-llama-3_1-8b}
+    volumes:
+      - /mnt/models/llama3:/models:ro
+      - /mnt/extradisk/hfcache:/cache
+    healthcheck:
+      start_period: 10m
+      timeout: 30s
+      retries: 10
+
+  ws-proxy:
+    environment:
+      S2S_URL: http://ultravox:80/s2s

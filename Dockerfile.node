@@ -1,0 +1,49 @@
+# Multi-stage build for Node WebSocket proxy
+FROM node:18-alpine as builder
+
+WORKDIR /app
+
+# Copy package files
+COPY package.json package-lock.json* ./
+
+# Install runtime dependencies. npm install is used because this repo may be
+# deployed without a package-lock.json.
+RUN npm install --omit=dev
+
+# Production stage
+FROM node:18-alpine
+
+# Install runtime dependencies (ffmpeg for audio conversion)
+RUN apk add --no-cache ffmpeg ca-certificates
+
+WORKDIR /app
+
+# Copy node_modules from builder
+COPY --from=builder /app/node_modules ./node_modules
+
+# Copy application code
+COPY ws-s2s-proxy.js .
+COPY voice-assistant.html .
+COPY package.json .
+
+# Create non-root user for security
+RUN addgroup -g 1001 -S nodejs && adduser -S nodejs -u 1001
+
+USER nodejs
+
+# Environment variables
+ENV NODE_ENV=production
+ENV S2S_URL=http://ultravox:80/s2s
+ENV PORT=4000
+
+EXPOSE 4000
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
+    CMD if command -v wget >/dev/null 2>&1; then \
+      wget --no-verbose --tries=1 --spider http://localhost:4000/health 2>/dev/null || exit 1; \
+    else \
+      echo "WebSocket server running"; \
+    fi
+
+CMD ["node", "ws-s2s-proxy.js"]

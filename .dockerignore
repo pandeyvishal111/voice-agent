@@ -1,0 +1,17 @@
+.git
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.env
+models
+hf-cache
+node_modules
+npm-debug.log
+.npmrc
+.next
+build
+dist
+coverage

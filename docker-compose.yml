@@ -1,0 +1,110 @@
+services:
+  ultravox:
+    platform: linux/amd64
+    build:
+      context: .
+      args:
+        TARGETPLATFORM: linux/amd64
+    image: ultravox-inference:latest
+    expose:
+      - "80"
+    environment:
+      ULTRAVOX_MODEL_ID: fixie-ai/ultravox-v0_5-llama-3_1-8b
+      HF_HOME: /cache
+      HF_HUB_CACHE: /cache/hub
+      HUGGINGFACE_HUB_CACHE: /cache/hub
+      TRANSFORMERS_CACHE: /cache/hub
+    volumes:
+      - ${HF_CACHE_DIR:-./hf-cache}:/cache
+      - ${MODEL_DIR:-./models}:/models
+    gpus: all
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: always
+
+  ws-proxy:
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: Dockerfile.node
+    image: ultravox-ws-proxy:latest
+    ports:
+      - "4000:4000"
+    environment:
+      S2S_URL: http://ultravox:80/s2s
+      TTS_URL: http://tts:5002/tts
+      PORT: 4000
+      NODE_ENV: production
+    depends_on:
+      ultravox:
+        condition: service_healthy
+      tts:
+        condition: service_healthy
+    restart: always
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:4000', () => process.exit(0)).on('error', () => process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  tts:
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: Dockerfile.tts
+    image: ultravox-tts:latest
+    expose:
+      - "5002"
+    environment:
+      PIPER_MODEL: /voices/en_US-lessac-medium.onnx
+      PIPER_CONFIG: /voices/en_US-lessac-medium.onnx.json
+      TTS_MAX_TEXT_CHARS: 1200
+    restart: always
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5002/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  nginx:
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: Dockerfile.nginx
+    image: ultravox-nginx:latest
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./certs:/etc/nginx/ssl:ro
+      - ./letsencrypt:/etc/letsencrypt:ro
+      - nginx-cache:/var/cache/nginx
+      - nginx-logs:/var/log/nginx
+    depends_on:
+      - ultravox
+      - ws-proxy
+    restart: always
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-k", "https://127.0.0.1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  nginx-cache:
+  nginx-logs:

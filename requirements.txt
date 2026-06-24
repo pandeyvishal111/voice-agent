@@ -1,0 +1,14 @@
+fastapi==0.95.2
+uvicorn[standard]==0.22.0
+soundfile==0.12.1
+pydantic==1.10.11
+prometheus-client==0.16.0
+pynvml==11.0.0
+numpy==1.26.0
+aiofiles==23.2.1
+python-multipart==0.0.6
+transformers==4.49.0
+accelerate==1.4.0
+peft==0.14.0
+librosa==0.10.2.post1
+huggingface-hub[hf-xet]==0.29.1
